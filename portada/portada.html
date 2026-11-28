@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portada Columpio</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #bdbdbd; overflow: hidden; font-family: system-ui, sans-serif; }
+  canvas { display: block; }
+  #ui { position: fixed; right: 16px; bottom: 16px; display: flex; gap: 8px; }
+  #ui button { padding: 10px 16px; border: 2px solid #000; background: #fff; border-radius: 10px; font-weight: 600; cursor: pointer; }
+  body.render #ui { display: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="ui"><button id="dl">Descargar PNG 2560×1440</button></div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const RENDER = new URLSearchParams(location.search).has('render');
+if (RENDER) document.body.classList.add('render');
+
+// ---------- escena ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(RENDER ? 1 : Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xb8b8b8);
+
+const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.1, 300);
+camera.position.set(0, 3.45, 22);
+const target = new THREE.Vector3(0, 2.75, 0);
+camera.lookAt(target);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8a8a, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(-6, 14, 12);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -10, right: 10, top: 12, bottom: -4, near: 1, far: 50 });
+sun.shadow.radius = 6;
+scene.add(sun);
+
+// cúpula de fondo y piso
+const dome = new THREE.Mesh(new THREE.SphereGeometry(70, 64, 32),
+  new THREE.MeshStandardMaterial({ color: 0xe6e6e6, side: THREE.BackSide, roughness: 1 }));
+dome.position.set(0, -20, -25);
+scene.add(dome);
+const floor = new THREE.Mesh(new THREE.CircleGeometry(80, 64),
+  new THREE.MeshStandardMaterial({ color: 0xc4c4c4, roughness: 1 }));
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+// ---------- materiales ----------
+const WHITE = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55 });
+const BLACK = new THREE.MeshPhongMaterial({ color: 0x050505, specular: 0x888888, shininess: 90 });
+const LINE  = new THREE.MeshBasicMaterial({ color: 0x000000 });
+const HIGHLIGHT = new THREE.MeshBasicMaterial({ color: 0xffffff });
+
+// contorno negro (técnica "inverted hull")
+function outlineMat(t) {
+  return new THREE.ShaderMaterial({
+    uniforms: { t: { value: t } },
+    vertexShader: `uniform float t; void main(){ vec3 p = position + normalize(normal) * t;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(p,1.0); }`,
+    fragmentShader: `void main(){ gl_FragColor = vec4(0.0,0.0,0.0,1.0); }`,
+    side: THREE.BackSide
+  });
+}
+function solid(geo, mat = WHITE, outline = 0.05) {
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = true; m.receiveShadow = true;
+  if (outline) m.add(new THREE.Mesh(geo, outlineMat(outline)));
+  return m;
+}
+function limb(a, b, r, outline = 0.045) {
+  const dir = new THREE.Vector3().subVectors(b, a);
+  const m = solid(new THREE.CapsuleGeometry(r, dir.length(), 8, 20), WHITE, outline);
+  m.position.copy(a).add(b).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  return m;
+}
+// coloca un objeto sobre la superficie de la cabeza mirando hacia afuera
+function onHead(obj, r, x, y, z = 1, lift = 0) {
+  const d = new THREE.Vector3(x, y, z).normalize();
+  obj.position.copy(d).multiplyScalar(r + lift);
+  obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
+  return obj;
+}
+function ellipsoid(mat, sx, sy, sz) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), mat);
+  m.scale.set(sx, sy, sz);
+  return m;
+}
+function arc(radius, tube, angle, rotZ) {
+  const m = new THREE.Mesh(new THREE.TorusGeometry(radius, tube, 10, 32, angle), LINE);
+  m.rotation.z = rotZ;
+  const g = new THREE.Group(); g.add(m);
+  return g;
+}
+function eye(sx, sy, sz) {
+  const g = new THREE.Group();
+  g.add(ellipsoid(BLACK, sx, sy, sz));
+  const h = ellipsoid(HIGHLIGHT, sx * 0.24, sy * 0.26, 0.03);
+  h.position.set(-sx * 0.35, sy * 0.33, sz * 0.86);
+  g.add(h);
+  return g;
+}
+
+// ---------- personaje ----------
+// origen = punto donde se sienta sobre la tabla
+function character({ female, outerHand, innerHand, lean }) {
+  const c = new THREE.Group();
+  const R = 0.95;
+
+  // cuerpo
+  if (female) {
+    const dress = solid(new THREE.CylinderGeometry(0.42, 0.78, 1.2, 48), WHITE, 0.05);
+    dress.position.y = 0.62;
+    c.add(dress);
+    const hem = new THREE.Mesh(new THREE.TorusGeometry(0.765, 0.03, 8, 64), LINE);
+    hem.rotation.x = Math.PI / 2; hem.position.y = 0.16;
+    c.add(hem);
+  } else {
+    const body = solid(new THREE.CapsuleGeometry(0.5, 0.35, 10, 32), WHITE, 0.05);
+    body.position.y = 0.66;
+    c.add(body);
+    for (const [y, w] of [[0.24, 0.44], [0.17, 0.44]]) {
+      const s = new THREE.Mesh(new THREE.BoxGeometry(w, 0.028, 0.05), LINE);
+      s.position.set(0, y, 0.47);
+      c.add(s);
+    }
+  }
+
+  // piernas (sentado: hacia adelante y abajo)
+  for (const x of [-0.26, 0.26]) {
+    c.add(limb(new THREE.Vector3(x, 0.15, 0.15), new THREE.Vector3(x, -0.25, 0.75), 0.24));
+  }
+
+  // brazos y manos
+  for (const hand of [outerHand, innerHand]) {
+    const sh = new THREE.Vector3(Math.sign(hand.x) * 0.42, 1.05, 0.05);
+    c.add(limb(sh, hand, 0.14));
+    const h = solid(new THREE.SphereGeometry(0.23, 32, 20), WHITE, 0.045);
+    h.position.copy(hand);
+    c.add(h);
+  }
+
+  // cabeza
+  const head = new THREE.Group();
+  head.position.y = 2.05;
+  head.rotation.z = lean;
+  head.add(solid(new THREE.SphereGeometry(R, 64, 48), WHITE, 0.07));
+  c.add(head);
+
+  if (!female) {
+    // ojo grande
+    head.add(onHead(eye(0.36, 0.44, 0.17), R * 0.9, -0.4, -0.02));
+    // ojo entrecerrado
+    const e = new THREE.Group();
+    // mitad inferior del ojo (párpado cerrado a la mitad)
+    const half = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32, 0, Math.PI * 2, Math.PI * 0.47, Math.PI * 0.53),
+      new THREE.MeshPhongMaterial({ color: 0x050505, specular: 0x888888, shininess: 90, side: THREE.DoubleSide }));
+    half.scale.set(0.46, 0.4, 0.16); half.position.y = 0.05;
+    e.add(half);
+    const lidLine = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.04, 0.06), LINE);
+    lidLine.position.set(0.02, 0.06, 0.13); lidLine.rotation.z = -0.04;
+    e.add(lidLine);
+    const hl = ellipsoid(HIGHLIGHT, 0.09, 0.05, 0.02);
+    hl.position.set(0.02, -0.13, 0.14);
+    e.add(hl);
+    head.add(onHead(e, R * 0.9, 0.42, -0.08));
+    // cejas
+    head.add(onHead(arc(0.24, 0.028, Math.PI * 0.75, Math.PI * 0.12), R, -0.33, 0.62, 0.85, 0.01));
+    head.add(onHead(arc(0.17, 0.026, Math.PI * 0.8, Math.PI * 0.1), R, 0.44, 0.46, 1, 0.01));
+  } else {
+    for (const s of [-1, 1]) {
+      const e = eye(0.33, 0.42, 0.16);
+      // pestañas
+      for (const a of [0.35, 0.6, 0.85]) {
+        const ang = s < 0 ? Math.PI - a : a;
+        const lash = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.16, 8), LINE);
+        const dir = new THREE.Vector3(Math.cos(ang), Math.sin(ang), 0);
+        lash.position.set(Math.cos(ang) * 0.38, Math.sin(ang) * 0.47, 0.06);
+        lash.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+        e.add(lash);
+      }
+      head.add(onHead(e, R * 0.9, s * 0.37, -0.02));
+    }
+    // sonrisa
+    head.add(onHead(arc(0.11, 0.022, Math.PI, Math.PI), R, 0, -0.5, 1, 0.01));
+    // moño
+    const bow = new THREE.Group();
+    for (const s of [-1, 1]) {
+      const wing = solid(new THREE.ConeGeometry(0.26, 0.5, 32), BLACK, 0.03);
+      wing.rotation.z = s * Math.PI / 2;
+      wing.position.x = s * 0.27;
+      wing.scale.z = 0.6;
+      bow.add(wing);
+    }
+    bow.add(solid(new THREE.SphereGeometry(0.13, 24, 16), BLACK, 0.03));
+    onHead(bow, R, 0.55, 0.8, 0.35, 0.05);
+    bow.rotateZ(-0.2);
+    head.add(bow);
+  }
+  return c;
+}
+
+// ---------- columpio ----------
+const TOP = 8.2, SEAT = 1.6, ROPE_X = 2.45;
+const frameMat = WHITE;
+const bar = solid(new THREE.CylinderGeometry(0.16, 0.16, 10.4, 24), frameMat, 0.05);
+bar.rotation.z = Math.PI / 2; bar.position.y = TOP;
+scene.add(bar);
+for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+  const a = new THREE.Vector3(sx * 4.9, TOP, 0);
+  const b = new THREE.Vector3(sx * 5.6, 0, sz * 2.2);
+  const leg = limb(a, b, 0.15, 0.05);
+  scene.add(leg);
+}
+
+const rig = new THREE.Group();          // todo lo que cuelga y se mece
+rig.position.y = TOP;
+scene.add(rig);
+const L = TOP - SEAT;
+for (const x of [-ROPE_X, ROPE_X]) {
+  const rope = solid(new THREE.CylinderGeometry(0.045, 0.045, L, 12), new THREE.MeshStandardMaterial({ color: 0x9a9a9a, roughness: 0.9 }), 0.025);
+  rope.position.set(x, -L / 2, 0);
+  rig.add(rope);
+}
+const seat = solid(new THREE.BoxGeometry(5.6, 0.18, 0.95), WHITE, 0.05);
+seat.position.y = -L - 0.09;
+rig.add(seat);
+
+const CX = 1.18;
+const boy = character({
+  female: false, lean: 0.08,
+  outerHand: new THREE.Vector3(-(ROPE_X - CX), 1.55, 0.02),
+  innerHand: new THREE.Vector3(CX - 0.12, 0.85, 0.45),
+});
+boy.position.set(-CX, -L, 0.05);
+boy.rotation.y = 0.08;
+rig.add(boy);
+
+const girl = character({
+  female: true, lean: -0.08,
+  outerHand: new THREE.Vector3(ROPE_X - CX, 1.55, 0.02),
+  innerHand: new THREE.Vector3(-(CX - 0.12), 0.85, 0.45),
+});
+girl.position.set(CX, -L, 0.05);
+girl.rotation.y = -0.08;
+rig.add(girl);
+
+// corazones
+const heart = new THREE.Shape();
+heart.moveTo(0, -0.5);
+heart.bezierCurveTo(-0.9, 0.1, -0.55, 0.85, 0, 0.42);
+heart.bezierCurveTo(0.55, 0.85, 0.9, 0.1, 0, -0.5);
+const heartGeo = new THREE.ExtrudeGeometry(heart, { depth: 0.12, bevelEnabled: true, bevelSize: 0.06, bevelThickness: 0.06, bevelSegments: 4, curveSegments: 24 });
+heartGeo.center();
+const hearts = [];
+for (const [x, y, s, r] of [[0, 5.3, 0.55, 0], [-0.75, 5.85, 0.3, 0.3], [0.8, 5.95, 0.34, -0.3]]) {
+  const h = solid(heartGeo, BLACK, 0);
+  h.position.set(x, y, 0.4); h.scale.setScalar(s); h.rotation.z = r;
+  scene.add(h); hearts.push(h);
+}
+
+// ---------- render ----------
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(target);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI / 2 - 0.05;
+
+function pose(t) {
+  rig.rotation.x = RENDER ? -0.1 : Math.sin(t * 1.4) * 0.16;
+  hearts.forEach((h, i) => { h.position.y += RENDER ? 0 : Math.sin(t * 2 + i) * 0.002; h.rotation.y = RENDER ? 0 : Math.sin(t + i) * 0.4; });
+}
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  pose(clock.getElapsedTime());
+  controls.update();
+  renderer.render(scene, camera);
+});
+if (RENDER) { pose(0); renderer.render(scene, camera); window.__ready = true; }
+
+// descarga en 2560x1440
+document.getElementById('dl').onclick = () => {
+  const old = new THREE.Vector2(); renderer.getSize(old);
+  const pr = renderer.getPixelRatio();
+  renderer.setPixelRatio(1); renderer.setSize(2560, 1440, false);
+  camera.aspect = 16 / 9; camera.updateProjectionMatrix();
+  renderer.render(scene, camera);
+  const a = document.createElement('a');
+  a.href = renderer.domElement.toDataURL('image/png');
+  a.download = 'portada_youtube.png'; a.click();
+  renderer.setPixelRatio(pr); renderer.setSize(old.x, old.y); resize();
+};
+</script>
+</body>
+</html>
